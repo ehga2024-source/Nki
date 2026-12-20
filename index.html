@@ -1,0 +1,607 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>NKI / WAV Lab + SF2</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif; margin: 16px; background: #111; color: #eee; line-height: 1.45; }
+    .box { max-width: 860px; margin: 0 auto; background: #181818; border: 1px solid #2c2c2c; border-radius: 12px; padding: 14px; }
+    h2 { margin: 0 0 8px; font-size: 1.15rem; }
+    button, input, select { margin: 6px 4px 6px 0; font-size: 14px; padding: 8px 11px; border-radius: 8px; border: 1px solid #3a3a3a; background: #242424; color: #fff; max-width: 100%; }
+    button.primary { background: #0284c7; border-color: #38bdf8; font-weight: 600; }
+    button.ok { background: #15803d; border-color: #22c55e; font-weight: 600; }
+    button.warn { background: #b45309; border-color: #f59e0b; font-weight: 600; }
+    button.diag { background: #312e81; border-color: #818cf8; font-weight: 600; }
+    button:disabled { opacity: 0.45; }
+    .meta { margin: 6px 0 8px; font-size: 13px; color: #cbd5e1; background: #121212; border: 1px solid #262626; border-radius: 8px; padding: 8px 10px; word-break: break-word; }
+    .opts { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 6px 0 8px; font-size: 13px; color: #cbd5e1; }
+    .opts label { display: inline-flex; align-items: center; gap: 5px; }
+    pre { background: #0e0e0e; padding: 10px; border-radius: 8px; overflow: auto; max-height: 300px; font-size: 12px; border: 1px solid #262626; white-space: pre-wrap; word-break: break-word; }
+    .list { margin-top: 8px; max-height: 260px; overflow: auto; border: 1px solid #262626; border-radius: 8px; background: #0e0e0e; padding: 6px; }
+    .row { display: flex; align-items: center; gap: 8px; padding: 6px; border-bottom: 1px solid #1d1d1d; font-size: 13px; flex-wrap: wrap; }
+    .row:last-child { border-bottom: none; }
+    .row input[type="number"] { width: 64px; margin: 0; padding: 4px 6px; font-size: 13px; }
+    .badge { font-size: 11px; padding: 2px 6px; border-radius: 5px; background: #27272a; border: 1px solid #3f3f46; }
+    .info-sub { color: #94a3b8; font-size: 11px; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h2>Inspector RIFF/WAVE + NKI/NCW + WebAudio + SF2</h2>
+    <input id="fileInput" type="file" multiple />
+    <div id="fileMeta" class="meta">Selecciona un .nki/.nkx/.zip para inspeccionar o uno/varios .wav para armar el .sf2.</div>
+
+    <div class="opts">
+      <label><input id="stereoMix" type="checkbox" checked /> Mezclar estéreo a mono</label>
+      <label><input id="keepLoops" type="checkbox" checked /> Usar loops del WAV (smpl)</label>
+      <label><input id="splitRanges" type="checkbox" checked /> Repartir keyRange entre notas</label>
+      <label>Release (s): <input id="relSec" type="number" step="0.05" min="0.05" max="5" value="0.45" style="width:72px;margin:0;padding:4px 6px;" /></label>
+    </div>
+
+    <div class="opts">
+      <label>Offset PCM: <input id="pcmOffset" type="number" min="0" value="4096" style="width:110px;margin:0;padding:4px 6px;" /></label>
+      <label>SR:
+        <select id="pcmSr" style="margin:0;padding:6px 8px;">
+          <option value="22050">22050</option>
+          <option value="44100" selected>44100</option>
+          <option value="48000">48000</option>
+        </select>
+      </label>
+      <label>Fmt:
+        <select id="pcmFmt" style="margin:0;padding:6px 8px;">
+          <option value="16" selected>PCM 16-bit LE</option>
+          <option value="8">PCM 8-bit</option>
+        </select>
+      </label>
+      <button id="rawPlayBtn" type="button" class="diag" disabled>Escuchar PCM crudo (2s)</button>
+    </div>
+
+    <div>
+      <button id="loadBtn" type="button" class="warn" disabled>1. Cargar a memoria</button>
+      <button id="scanBtn" type="button" disabled>2. Escanear WAV / NKI / NCW / ZIP</button>
+      <button id="allTestsBtn" type="button" class="diag" disabled>Probar todo (firmas/entropía/strings)</button>
+      <button id="zlibBtn" type="button" class="diag" disabled>Probar zlib + buscar firmas</button>
+      <button id="extractBtn" type="button" disabled>3. Extraer marcados</button>
+      <button id="playBtn" type="button" class="primary" disabled>Reproducir marcado</button>
+      <button id="exportSf2Btn" type="button" class="ok" disabled>Descargar .SF2</button>
+      <button id="exportReportBtn" type="button" disabled>Exportar JSON</button>
+    </div>
+
+    <div class="opts">
+      <button id="selWavBtn" type="button" disabled>Marcar solo WAV</button>
+      <button id="selBinBtn" type="button" disabled>Marcar NKI/NCW/ZIP</button>
+      <button id="clearSelBtn" type="button" disabled>Desmarcar todo</button>
+    </div>
+
+    <div id="wavList" class="list"><div class="row" style="color:#999;">Sin muestras cargadas todavía.</div></div>
+    <pre id="log">Listo.</pre>
+  </div>
+
+  <script>
+    let selectedFiles = [];
+    let baseName = 'instrumento';
+    let buf = null;
+    let entries = [];
+    let lastReport = null;
+    let ctx = null;
+
+    const logEl = document.getElementById('log');
+    const metaEl = document.getElementById('fileMeta');
+    const log = (m) => { logEl.textContent += '\n' + m; logEl.scrollTop = logEl.scrollHeight; };
+
+    function readBufferCompat(f) {
+      if (typeof f.arrayBuffer === 'function') {
+        return f.arrayBuffer().then((ab) => new Uint8Array(ab)).catch(() => readWithFileReader(f));
+      }
+      return readWithFileReader(f);
+    }
+
+    function readWithFileReader(f) {
+      return new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(new Uint8Array(fr.result));
+        fr.onerror = () => reject(fr.error || new Error('Error leyendo archivo'));
+        fr.readAsArrayBuffer(f);
+      });
+    }
+
+    function isWav(bytes) {
+      return bytes.length >= 44 &&
+        bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+        bytes[8] === 0x57 && bytes[9] === 0x41 && bytes[10] === 0x56 && bytes[11] === 0x45;
+    }
+
+    function findAll(bytes, needle) {
+      const enc = typeof needle === 'string' ? new TextEncoder().encode(needle) : needle;
+      const offsets = [];
+      for (let i = 0; i <= bytes.length - enc.length; i++) {
+        let ok = true;
+        for (let j = 0; j < enc.length; j++) { if (bytes[i + j] !== enc[j]) { ok = false; break; } }
+        if (ok) offsets.push(i);
+      }
+      return offsets;
+    }
+
+    function blockEntropy(slice) {
+      if (!slice.length) return 0;
+      const freq = new Uint32Array(256);
+      const sampleLen = Math.min(slice.length, 65536);
+      for (let i = 0; i < sampleLen; i++) freq[slice[i]]++;
+      let h = 0;
+      for (let i = 0; i < 256; i++) {
+        if (!freq[i]) continue;
+        const p = freq[i] / sampleLen;
+        h -= p * Math.log2(p);
+      }
+      return h;
+    }
+
+    function updateButtons() {
+      const hasAny = entries.length > 0;
+      const hasWav = entries.some(e => e.kind === 'wav');
+      const hasPlayableWav = entries.some(e => e.checked && e.kind === 'wav');
+      document.getElementById('extractBtn').disabled = !hasAny;
+      document.getElementById('playBtn').disabled = !hasPlayableWav;
+      document.getElementById('exportSf2Btn').disabled = !hasWav;
+      document.getElementById('exportReportBtn').disabled = !hasAny && !lastReport;
+      document.getElementById('selWavBtn').disabled = !hasWav;
+      document.getElementById('selBinBtn').disabled = !entries.some(e => e.kind !== 'wav');
+      document.getElementById('clearSelBtn').disabled = !hasAny;
+    }
+
+    function makeEntry(kind, name, bytes, rootMidi = 60, checked = false, offset = null) {
+      const sample = bytes.subarray(0, Math.min(bytes.length, 65536));
+      return {
+        kind,
+        name,
+        rootMidi,
+        checked,
+        size: bytes.length,
+        offset,
+        entropy: Number(blockEntropy(sample).toFixed(2)),
+        getBytes: () => bytes
+      };
+    }
+
+    async function loadSelected() {
+      if (!selectedFiles.length) return;
+      buf = null;
+      entries = [];
+      lastReport = null;
+      renderList();
+      ['scanBtn', 'allTestsBtn', 'zlibBtn', 'rawPlayBtn', 'extractBtn', 'playBtn', 'exportSf2Btn', 'exportReportBtn', 'selWavBtn', 'selBinBtn', 'clearSelBtn']
+        .forEach(id => document.getElementById(id).disabled = true);
+
+      if (selectedFiles.length === 1) {
+        const f = selectedFiles[0];
+        baseName = (f.name || 'instrumento').replace(/\.[^.]+$/, '');
+        logEl.textContent = `Leyendo ${f.name} (${f.size} bytes)...`;
+        buf = await readBufferCompat(f);
+        ['allTestsBtn', 'zlibBtn', 'rawPlayBtn', 'scanBtn'].forEach(id => document.getElementById(id).disabled = false);
+
+        if (isWav(buf)) {
+          entries = [makeEntry('wav', f.name, buf, 60, true, 0)];
+          renderList();
+          updateButtons();
+          log(`WAV directo listo (${buf.length} bytes). Ya puedes exportar .SF2.`);
+        } else {
+          log(`Contenedor cargado (${buf.length} bytes, entropía global ~${blockEntropy(buf).toFixed(2)}).`);
+        }
+        return;
+      }
+
+      baseName = 'pack_sf2';
+      logEl.textContent = `Cargando ${selectedFiles.length} archivo(s)...`;
+      for (let i = 0; i < selectedFiles.length; i++) {
+        const f = selectedFiles[i];
+        const bytes = await readBufferCompat(f);
+        if (isWav(bytes)) {
+          const midiMatch = f.name.match(/midi[_-]?(\d{1,3})/i);
+          const rootMidi = midiMatch ? Math.min(127, Math.max(0, Number(midiMatch[1]))) : Math.min(127, 60 + i);
+          entries.push(makeEntry('wav', f.name, bytes, rootMidi, true, 0));
+          log(`+ ${f.name} (WAV, root ${rootMidi})`);
+        } else if (/\.ncw$/i.test(f.name)) {
+          entries.push(makeEntry('ncw', f.name, bytes, 60, false, 0));
+          log(`+ ${f.name} (NCW sin decodificador nativo)`);
+        } else if (/\.nki$/i.test(f.name)) {
+          entries.push(makeEntry('nki', f.name, bytes, 60, false, 0));
+          log(`+ ${f.name} (NKI)`);
+        } else {
+          log(`Omitido: ${f.name}`);
+        }
+      }
+      renderList();
+      updateButtons();
+    }
+
+    document.getElementById('fileInput').addEventListener('change', async (e) => {
+      selectedFiles = Array.from(e.target.files || []);
+      if (!selectedFiles.length) return;
+      metaEl.textContent = selectedFiles.length === 1
+        ? `Seleccionado: ${selectedFiles[0].name} (${selectedFiles[0].size} bytes)`
+        : `Seleccionados: ${selectedFiles.length} archivos`;
+      document.getElementById('loadBtn').disabled = false;
+      await loadSelected();
+    });
+
+    document.getElementById('loadBtn').addEventListener('click', loadSelected);
+
+    document.getElementById('selWavBtn').addEventListener('click', () => {
+      entries.forEach(e => { e.checked = e.kind === 'wav'; });
+      renderList(); updateButtons();
+    });
+    document.getElementById('selBinBtn').addEventListener('click', () => {
+      entries.forEach(e => { e.checked = e.kind !== 'wav'; });
+      renderList(); updateButtons();
+    });
+    document.getElementById('clearSelBtn').addEventListener('click', () => {
+      entries.forEach(e => { e.checked = false; });
+      renderList(); updateButtons();
+    });
+
+    document.getElementById('allTestsBtn').addEventListener('click', () => {
+      if (!buf) return;
+      log('=== BATERÍA COMPLETA DE PRUEBAS ===');
+      const needles = ['NI FC', 'MTD', 'TOC', 'NCW', 'RIFF', 'WAVE', 'FORM', 'AIFF', 'OggS', 'fLaC', 'ID3', 'sfbk', 'KONTAKT', 'PK\x03\x04'];
+      const hits = needles
+        .map(s => { const o = findAll(buf, s); return o.length ? `${s === 'PK\x03\x04' ? 'ZIP' : s}:x${o.length}@${o[0]}` : null; })
+        .filter(Boolean);
+      log(`Firmas: ${hits.join(' | ') || 'ninguna'}`);
+
+      const step = Math.max(65536, Math.floor(buf.length / 32));
+      const ent = [];
+      for (let off = 0; off < buf.length && ent.length < 32; off += step) {
+        const h = blockEntropy(buf.subarray(off, Math.min(buf.length, off + 65536)));
+        ent.push(`${Math.round(off / 1024)}K:${h.toFixed(2)}`);
+      }
+      log(`Entropía (0..8): ${ent.join(' ')}`);
+
+      const refs = new Set();
+      let cur = '';
+      for (let i = 0; i < buf.length; i++) {
+        const b = buf[i];
+        if (b >= 32 && b <= 126) {
+          cur += String.fromCharCode(b);
+          if (cur.length > 260) cur = cur.slice(-260);
+        } else {
+          if (/\.(wav|ncw|nkx|nki|aif|aiff|ogg|flac|mp3|sf2)$/i.test(cur.trim())) {
+            const clean = cur.replace(/^[^A-Za-z0-9_./\\:-]+/, '').trim();
+            if (clean.length >= 5) refs.add(clean);
+            if (refs.size >= 25) break;
+          }
+          cur = '';
+        }
+      }
+      log(refs.size ? `Rutas/nombres (${refs.size}): ${Array.from(refs).join(' | ')}` : 'Rutas/nombres: ninguna detectada.');
+
+      lastReport = {
+        file: baseName,
+        size: buf.length,
+        globalEntropy: Number(blockEntropy(buf).toFixed(2)),
+        hits,
+        refs: Array.from(refs),
+        entries: entries.map(e => ({ kind: e.kind, name: e.name, size: e.size, offset: e.offset, entropy: e.entropy, rootMidi: e.rootMidi }))
+      };
+      updateButtons();
+    });
+
+    document.getElementById('rawPlayBtn').addEventListener('click', async () => {
+      if (!buf) return;
+      const off = Math.max(0, Math.min(buf.length - 2, Number(document.getElementById('pcmOffset').value) || 0));
+      const sr = Number(document.getElementById('pcmSr').value) || 44100;
+      const bits = Number(document.getElementById('pcmFmt').value) || 16;
+      const frames = Math.min(sr * 2, Math.floor((buf.length - off) / (bits / 8)));
+      if (frames < 100) { log('PCM crudo: offset demasiado cerca del final.'); return; }
+
+      ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+      if (ctx.state === 'suspended') await ctx.resume();
+      const ab = ctx.createBuffer(1, frames, sr);
+      const ch0 = ab.getChannelData(0);
+      const dv = new DataView(buf.buffer, buf.byteOffset + off, frames * (bits / 8));
+      for (let i = 0; i < frames; i++) {
+        ch0[i] = bits === 8 ? (buf[off + i] - 128) / 128 : dv.getInt16(i * 2, true) / 32768;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = ab; src.connect(ctx.destination); src.start();
+      log(`PCM crudo @${off} (${sr} Hz, ${bits}-bit, 2s) — solo diagnóstico.`);
+    });
+
+    async function tryInflate(slice, format) {
+      if (typeof DecompressionStream === 'undefined') return null;
+      try {
+        const ds = new DecompressionStream(format);
+        const stream = new Blob([slice]).stream().pipeThrough(ds);
+        const ab = await new Response(stream).arrayBuffer();
+        return new Uint8Array(ab);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function collectSignatures(bytes, sourceTag) {
+      const added = [];
+      for (let i = 0; i < bytes.length - 12; i++) {
+        if (bytes[i] === 0x52 && bytes[i+1] === 0x49 && bytes[i+2] === 0x46 && bytes[i+3] === 0x46 &&
+            bytes[i+8] === 0x57 && bytes[i+9] === 0x41 && bytes[i+10] === 0x56 && bytes[i+11] === 0x45) {
+          const size = new DataView(bytes.buffer, bytes.byteOffset + i + 4, 4).getUint32(0, true) + 8;
+          if (i + size <= bytes.length && size >= 44) {
+            const offset = i;
+            added.push(makeEntry('wav', `${baseName}_${sourceTag}_WAV_${added.length + 1}.wav`, bytes.slice(offset, offset + size), 60, true, offset));
+            i += size - 1;
+          }
+        }
+      }
+      const nifc = findAll(bytes, 'NI FC');
+      nifc.forEach((off, idx) => {
+        const end = nifc[idx + 1] ? Math.min(nifc[idx + 1], off + 16 * 1024 * 1024) : Math.min(bytes.length, off + 16 * 1024 * 1024);
+        if (end - off >= 64) {
+          added.push(makeEntry('nki', `${baseName}_${sourceTag}_NIFC_${idx + 1}.nki.bin`, bytes.slice(off, end), 60, false, off));
+        }
+      });
+      const ncw = findAll(bytes, 'NCW');
+      ncw.forEach((off, idx) => {
+        const end = ncw[idx + 1] ? Math.min(ncw[idx + 1], off + 32 * 1024 * 1024) : Math.min(bytes.length, off + 32 * 1024 * 1024);
+        if (end - off >= 32) {
+          added.push(makeEntry('ncw', `${baseName}_${sourceTag}_NCW_${idx + 1}.ncw`, bytes.slice(off, end), 60, false, off));
+        }
+      });
+      const zips = findAll(bytes, 'PK\x03\x04');
+      zips.forEach((off, idx) => {
+        const end = zips[idx + 1] ? Math.min(zips[idx + 1], off + 32 * 1024 * 1024) : bytes.length;
+        if (end - off >= 32) {
+          added.push(makeEntry('zip', `${baseName}_${sourceTag}_ZIP_${idx + 1}.zip`, bytes.slice(off, end), 60, false, off));
+        }
+      });
+      return added;
+    }
+
+    document.getElementById('zlibBtn').addEventListener('click', async () => {
+      if (!buf) return;
+      if (typeof DecompressionStream === 'undefined') { log('zlib: sin DecompressionStream.'); return; }
+      const candidates = [];
+      for (let i = 0; i < buf.length - 1 && candidates.length < 108; i++) {
+        if (buf[i] === 0x78 && (buf[i + 1] === 0x9c || buf[i + 1] === 0xda || buf[i + 1] === 0x01)) {
+          candidates.push(i);
+          i += 1;
+        }
+      }
+      let okCount = 0;
+      let foundFromInflate = 0;
+      for (const off of candidates) {
+        const chunk = buf.subarray(off, Math.min(buf.length, off + 524288));
+        const out = (await tryInflate(chunk, 'deflate')) || (await tryInflate(chunk.subarray(2), 'deflate-raw'));
+        if (out && out.length >= 16) {
+          okCount++;
+          const sigs = collectSignatures(out, `z${off}`);
+          if (sigs.length) {
+            entries.push(...sigs);
+            foundFromInflate += sigs.length;
+          }
+        }
+      }
+      renderList(); updateButtons();
+      log(`Resumen zlib: ${okCount}/${candidates.length} bloques descomprimidos; ${foundFromInflate} candidatos añadidos.`);
+    });
+
+    document.getElementById('scanBtn').addEventListener('click', () => {
+      if (!buf) return;
+      entries = collectSignatures(buf, 'raw');
+      const counts = entries.reduce((acc, e) => (acc[e.kind] = (acc[e.kind] || 0) + 1, acc), {});
+      log(`Escaneo directo: ${JSON.stringify(counts)}`);
+      renderList(); updateButtons();
+    });
+
+    function renderList() {
+      const box = document.getElementById('wavList');
+      if (!entries.length) {
+        box.innerHTML = '<div class="row" style="color:#999;">Sin bloques detectados.</div>';
+        return;
+      }
+      box.innerHTML = '';
+      entries.forEach((en, idx) => {
+        const row = document.createElement('div');
+        row.className = 'row';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox'; cb.checked = en.checked;
+        cb.onchange = () => { en.checked = cb.checked; updateButtons(); };
+        const badge = document.createElement('span');
+        badge.className = 'badge';
+        badge.textContent = en.kind.toUpperCase();
+        const txt = document.createElement('span');
+        txt.style.flex = '1';
+        txt.innerHTML = `#${idx + 1} ${en.name} <span class="info-sub">(${(en.size / 1024).toFixed(1)} KB · H=${en.entropy}${en.offset !== null ? ` · @${en.offset}` : ''})</span>`;
+        const root = document.createElement('input');
+        root.type = 'number'; root.min = 0; root.max = 127; root.value = en.rootMidi;
+        root.disabled = en.kind !== 'wav';
+        root.onchange = () => { en.rootMidi = Math.max(0, Math.min(127, Number(root.value) || 60)); };
+        row.append(cb, badge, txt, root);
+        box.appendChild(row);
+      });
+    }
+
+    function triggerDownload(bytes, name, mime) {
+      const blob = new Blob([bytes], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = name;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+    }
+
+    document.getElementById('extractBtn').addEventListener('click', () => {
+      const sel = entries.filter(e => e.checked);
+      sel.forEach((en, i) => {
+        const mime = en.kind === 'wav' ? 'audio/wav' : 'application/octet-stream';
+        setTimeout(() => triggerDownload(en.getBytes(), en.name, mime), i * 250);
+      });
+      log(`Extrayendo ${sel.length} elemento(s) marcados...`);
+    });
+
+    document.getElementById('exportReportBtn').addEventListener('click', () => {
+      const data = lastReport || {
+        file: baseName,
+        entries: entries.map(e => ({ kind: e.kind, name: e.name, size: e.size, offset: e.offset, entropy: e.entropy, rootMidi: e.rootMidi }))
+      };
+      const bytes = new TextEncoder().encode(JSON.stringify(data, null, 2));
+      triggerDownload(bytes, `${baseName}_report.json`, 'application/json');
+      log(`Informe JSON exportado: ${baseName}_report.json`);
+    });
+
+    document.getElementById('playBtn').addEventListener('click', async () => {
+      const en = entries.find(e => e.checked && e.kind === 'wav');
+      if (!en) return;
+      ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+      if (ctx.state === 'suspended') await ctx.resume();
+      const audioBuf = await ctx.decodeAudioData(en.getBytes().slice().buffer);
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf; src.connect(ctx.destination); src.start();
+      log(`Reproduciendo ${en.name} (${audioBuf.sampleRate} Hz)`);
+    });
+
+    function parseWavFull(wavBytes, mixStereo) {
+      const dv = new DataView(wavBytes.buffer, wavBytes.byteOffset, wavBytes.byteLength);
+      let fmt = 1, ch = 1, sr = 22050, bits = 16, dataOff = -1, dataLen = 0, loopStart = null, loopEnd = null, pos = 12;
+      while (pos + 8 <= wavBytes.length) {
+        const id = String.fromCharCode(wavBytes[pos], wavBytes[pos+1], wavBytes[pos+2], wavBytes[pos+3]);
+        const sz = dv.getUint32(pos + 4, true);
+        if (id === 'fmt ' && pos + 24 <= wavBytes.length) {
+          fmt = dv.getUint16(pos + 8, true); ch = dv.getUint16(pos + 10, true) || 1;
+          sr = dv.getUint32(pos + 12, true) || 22050; bits = dv.getUint16(pos + 22, true) || 16;
+        } else if (id === 'data') { dataOff = pos + 8; dataLen = Math.min(sz, wavBytes.length - dataOff); }
+        else if (id === 'smpl' && pos + 68 <= wavBytes.length && dv.getUint32(pos + 36, true) > 0) {
+          loopStart = dv.getUint32(pos + 52, true); loopEnd = dv.getUint32(pos + 56, true);
+        }
+        pos += 8 + sz + (sz % 2);
+      }
+      if (dataOff < 0 || dataLen < 2) return null;
+      const bps = Math.max(1, bits / 8);
+      const frames = Math.floor(dataLen / (bps * ch));
+      const samples = new Int16Array(frames);
+      for (let f = 0; f < frames; f++) {
+        let sum = 0, cnt = 0;
+        const maxCh = mixStereo ? ch : 1;
+        for (let c = 0; c < maxCh; c++) {
+          const o = dataOff + (f * ch + c) * bps;
+          if (o + bps > wavBytes.length) break;
+          let v = 0;
+          if (fmt === 3 && bits === 32) v = Math.max(-1, Math.min(1, dv.getFloat32(o, true)));
+          else if (bits === 16) v = dv.getInt16(o, true) / 32768;
+          else if (bits === 8) v = (wavBytes[o] - 128) / 128;
+          else if (bits === 24) {
+            const raw = wavBytes[o] | (wavBytes[o+1] << 8) | (wavBytes[o+2] << 16);
+            v = (raw & 0x800000 ? raw | ~0xffffff : raw) / 8388608;
+          }
+          sum += v; cnt++;
+        }
+        samples[f] = Math.max(-32768, Math.min(32767, Math.round((cnt ? sum / cnt : 0) * 32767)));
+      }
+      return { sampleRate: sr, samples, loopStart, loopEnd };
+    }
+
+    function buildSf2(selected, opts) {
+      const parsed = selected.map(e => ({ entry: e, p: parseWavFull(e.getBytes(), opts.mixStereo) }))
+        .filter(x => x.p && x.p.samples.length > 8)
+        .sort((a, b) => a.entry.rootMidi - b.entry.rootMidi);
+      if (!parsed.length) throw new Error('No hay muestras PCM válidas.');
+
+      const roots = parsed.map(x => x.entry.rootMidi);
+      if (new Set(roots).size !== roots.length) {
+        log('Aviso SF2: hay WAV con la misma nota MIDI raíz; revisa keyRange en tu sampler.');
+      }
+
+      const pad = 46;
+      let total = pad;
+      for (const x of parsed) total += x.p.samples.length + pad;
+      const smpl = new Uint8Array(total * 2);
+      const shdrEntries = [];
+      let cur = 0;
+      for (const x of parsed) {
+        const { entry, p } = x;
+        const start = cur;
+        smpl.set(new Uint8Array(p.samples.buffer, p.samples.byteOffset, p.samples.byteLength), cur * 2);
+        cur += p.samples.length; const end = cur; cur += pad;
+        let ls = start, le = Math.max(start + 1, end - 1), mode = 0;
+        if (opts.keepLoops && p.loopStart !== null && p.loopEnd !== null && p.loopEnd > p.loopStart && p.loopEnd < p.samples.length) {
+          ls = start + p.loopStart; le = start + p.loopEnd; mode = 1;
+        }
+        shdrEntries.push({ name: entry.name.replace(/\.wav$/i, '').slice(0, 19) || 'Sample', start, end, loopStart: ls, loopEnd: le, sampleRate: p.sampleRate, rootMidi: entry.rootMidi, mode });
+      }
+      shdrEntries.push({ name: 'EOS', start: 0, end: 0, loopStart: 0, loopEnd: 0, sampleRate: 0, rootMidi: 0, mode: 0 });
+
+      const chunk = (id, d) => { const o = new Uint8Array(8 + d.length + (d.length % 2)); for (let i = 0; i < 4; i++) o[i] = id.charCodeAt(i); new DataView(o.buffer).setUint32(4, d.length, true); o.set(d, 8); return o; };
+      const list = (t, a) => { const b = 4 + a.reduce((x, y) => x + y.length, 0); const o = new Uint8Array(8 + b); for (let i = 0; i < 4; i++) o[i] = 'LIST'.charCodeAt(i); new DataView(o.buffer).setUint32(4, b, true); for (let i = 0; i < 4; i++) o[8 + i] = t.charCodeAt(i); let p = 12; for (const x of a) { o.set(x, p); p += x.length; } return o; };
+      const zstr = (s, n) => { const b = new Uint8Array(n); for (let i = 0; i < Math.min(n - 1, s.length); i++) b[i] = s.charCodeAt(i); return b; };
+
+      const ifil = new Uint8Array(4); new DataView(ifil.buffer).setUint16(0, 2, true); new DataView(ifil.buffer).setUint16(2, 1, true);
+      const INFO = list('INFO', [chunk('ifil', ifil), chunk('isng', zstr('EMU8000', 16)), chunk('INAM', zstr(baseName.slice(0, 250), 256))]);
+      const sdta = list('sdta', [chunk('smpl', smpl)]);
+
+      const phdr = new Uint8Array(76); phdr.set(zstr('ExportSF2', 20), 0); phdr.set(zstr('EOP', 20), 38); new DataView(phdr.buffer).setUint16(58, 255, true); new DataView(phdr.buffer).setUint16(62, 1, true);
+      const pbag = new Uint8Array(8); new DataView(pbag.buffer).setUint16(4, 1, true);
+      const pmod = new Uint8Array(10); const pgen = new Uint8Array(8); new DataView(pgen.buffer).setUint16(0, 41, true);
+      const inst = new Uint8Array(44); inst.set(zstr('Inst0', 20), 0); inst.set(zstr('EOI', 20), 22); new DataView(inst.buffer).setUint16(42, shdrEntries.length - 1, true);
+
+      const nZone = shdrEntries.length - 1;
+      const ibag = new Uint8Array((nZone + 1) * 4); const imod = new Uint8Array(10);
+      const relTc = Math.round(1200 * Math.log2(Math.max(0.02, Math.min(20, opts.releaseSec))));
+      const igen = new Uint8Array(nZone * 5 * 4);
+      let ig = 0;
+      for (let i = 0; i < nZone; i++) {
+        new DataView(ibag.buffer).setUint16(i * 4, ig, true);
+        const dv = new DataView(igen.buffer);
+        const s = shdrEntries[i];
+        let lo = 0, hi = 127;
+        if (opts.splitRanges && nZone > 1) {
+          lo = i === 0 ? 0 : Math.floor((shdrEntries[i - 1].rootMidi + s.rootMidi) / 2) + 1;
+          hi = i === nZone - 1 ? 127 : Math.floor((s.rootMidi + shdrEntries[i + 1].rootMidi) / 2);
+          if (lo > hi) lo = hi = s.rootMidi;
+        }
+        dv.setUint16(ig * 4, 48, true); dv.setUint8(ig * 4 + 2, lo); dv.setUint8(ig * 4 + 3, hi); ig++;
+        dv.setUint16(ig * 4, 43, true); dv.setUint16(ig * 4 + 2, 127, true); ig++;
+        dv.setUint16(ig * 4, 38, true); dv.setInt16(ig * 4 + 2, relTc, true); ig++;
+        dv.setUint16(ig * 4, 54, true); dv.setUint16(ig * 4 + 2, s.mode, true); ig++;
+        dv.setUint16(ig * 4, 53, true); dv.setUint16(ig * 4 + 2, i, true); ig++;
+      }
+      new DataView(ibag.buffer).setUint16(nZone * 4, ig, true);
+
+      const shdr = new Uint8Array(shdrEntries.length * 46);
+      shdrEntries.forEach((s, i) => {
+        const o = i * 46; shdr.set(zstr(s.name, 20), o); const dv = new DataView(shdr.buffer);
+        dv.setUint32(o + 20, s.start, true); dv.setUint32(o + 24, s.end, true); dv.setUint32(o + 28, s.loopStart, true); dv.setUint32(o + 32, s.loopEnd, true); dv.setUint32(o + 36, s.sampleRate, true);
+        shdr[o + 40] = s.rootMidi; shdr[o + 44] = 1;
+      });
+      const pdta = list('pdta', [chunk('phdr', phdr), chunk('pbag', pbag), chunk('pmod', pmod), chunk('pgen', pgen), chunk('inst', inst), chunk('ibag', ibag), chunk('imod', imod), chunk('igen', igen), chunk('shdr', shdr)]);
+
+      const body = 4 + INFO.length + sdta.length + pdta.length;
+      const out = new Uint8Array(8 + body);
+      for (let i = 0; i < 4; i++) out[i] = 'RIFF'.charCodeAt(i);
+      new DataView(out.buffer).setUint32(4, body, true);
+      for (let i = 0; i < 4; i++) out[8 + i] = 'sfbk'.charCodeAt(i);
+      let o = 12; out.set(INFO, o); o += INFO.length; out.set(sdta, o); o += sdta.length; out.set(pdta, o);
+      return out;
+    }
+
+    document.getElementById('exportSf2Btn').addEventListener('click', () => {
+      const sel = entries.filter(e => e.checked && e.kind === 'wav');
+      if (!sel.length) {
+        log('Error SF2: marca al menos un bloque WAV válido.');
+        return;
+      }
+      try {
+        const sf2 = buildSf2(sel, {
+          mixStereo: document.getElementById('stereoMix').checked,
+          keepLoops: document.getElementById('keepLoops').checked,
+          splitRanges: document.getElementById('splitRanges').checked,
+          releaseSec: Number(document.getElementById('relSec').value) || 0.45
+        });
+        const outName = `${baseName}.sf2`;
+        triggerDownload(sf2, outName, 'audio/x-soundfont');
+        log(`SF2 exportado: ${outName} (${(sf2.length / 1024).toFixed(1)} KB)`);
+      } catch (err) {
+        log('Error SF2: ' + err.message);
+      }
+    });
+  </script>
+</body>
+</html>
