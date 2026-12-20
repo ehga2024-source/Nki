@@ -1,0 +1,431 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>NKI / WAV Lab + SF2</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif; margin: 16px; background: #111; color: #eee; line-height: 1.45; }
+    .box { max-width: 820px; margin: 0 auto; background: #181818; border: 1px solid #2c2c2c; border-radius: 12px; padding: 14px; }
+    h2 { margin: 0 0 8px; font-size: 1.15rem; }
+    button, input { margin: 6px 4px 6px 0; font-size: 15px; padding: 9px 12px; border-radius: 8px; border: 1px solid #3a3a3a; background: #242424; color: #fff; max-width: 100%; }
+    button.primary { background: #0284c7; border-color: #38bdf8; font-weight: 600; }
+    button.ok { background: #15803d; border-color: #22c55e; font-weight: 600; }
+    button.warn { background: #b45309; border-color: #f59e0b; font-weight: 600; }
+    button.diag { background: #312e81; border-color: #818cf8; font-weight: 600; }
+    button:disabled { opacity: 0.45; }
+    .meta { margin: 6px 0 8px; font-size: 13px; color: #cbd5e1; background: #121212; border: 1px solid #262626; border-radius: 8px; padding: 8px 10px; word-break: break-word; }
+    .opts { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 6px 0 8px; font-size: 13px; color: #cbd5e1; }
+    .opts label { display: inline-flex; align-items: center; gap: 5px; }
+    pre { background: #0e0e0e; padding: 10px; border-radius: 8px; overflow: auto; max-height: 260px; font-size: 12px; border: 1px solid #262626; white-space: pre-wrap; word-break: break-word; }
+    .list { margin-top: 8px; max-height: 250px; overflow: auto; border: 1px solid #262626; border-radius: 8px; background: #0e0e0e; padding: 6px; }
+    .row { display: flex; align-items: center; gap: 8px; padding: 6px; border-bottom: 1px solid #1d1d1d; font-size: 13px; flex-wrap: wrap; }
+    .row:last-child { border-bottom: none; }
+    .row input[type="number"] { width: 64px; margin: 0; padding: 4px 6px; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h2>Inspector RIFF/WAVE + WebAudio + SF2</h2>
+    <input id="fileInput" type="file" multiple />
+    <div id="fileMeta" class="meta">Selecciona un .nki para inspeccionar o uno/varios .wav para armar el .sf2.</div>
+
+    <div class="opts">
+      <label><input id="stereoMix" type="checkbox" checked /> Mezclar estéreo a mono (si no, canal L)</label>
+      <label><input id="keepLoops" type="checkbox" checked /> Usar loops del WAV (chunk smpl)</label>
+      <label>Release (s): <input id="relSec" type="number" step="0.05" min="0.05" max="5" value="0.45" style="width:72px;margin:0;padding:4px 6px;" /></label>
+    </div>
+
+    <div>
+      <button id="loadBtn" type="button" class="warn" disabled>1. Cargar a memoria</button>
+      <button id="scanBtn" type="button" disabled>2. Escanear RIFF/WAVE</button>
+      <button id="diagBtn" type="button" class="diag" disabled>Inspeccionar firmas</button>
+      <button id="extractBtn" type="button" disabled>3. Extraer WAVs</button>
+      <button id="playBtn" type="button" class="primary" disabled>Reproducir marcado</button>
+      <button id="exportSf2Btn" type="button" class="ok" disabled>Descargar .SF2</button>
+    </div>
+
+    <div id="wavList" class="list"><div class="row" style="color:#999;">Sin muestras cargadas todavía.</div></div>
+    <pre id="log">Listo.</pre>
+  </div>
+
+  <script>
+    let selectedFiles = [];
+    let baseName = 'instrumento';
+    let buf = null;
+    let entries = []; // { name, rootMidi, checked, getWavBytes() }
+    let ctx = null;
+
+    const logEl = document.getElementById('log');
+    const metaEl = document.getElementById('fileMeta');
+    const log = (m) => { logEl.textContent += '\n' + m; logEl.scrollTop = logEl.scrollHeight; };
+
+    function readBufferCompat(f) {
+      if (typeof f.arrayBuffer === 'function') {
+        return f.arrayBuffer().then((ab) => new Uint8Array(ab)).catch(() => readWithFileReader(f));
+      }
+      return readWithFileReader(f);
+    }
+
+    function readWithFileReader(f) {
+      return new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(new Uint8Array(fr.result));
+        fr.onerror = () => reject(fr.error || new Error('Error leyendo archivo'));
+        fr.readAsArrayBuffer(f);
+      });
+    }
+
+    function isWav(bytes) {
+      return bytes.length >= 44 &&
+        bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+        bytes[8] === 0x57 && bytes[9] === 0x41 && bytes[10] === 0x56 && bytes[11] === 0x45;
+    }
+
+    async function loadSelected() {
+      if (!selectedFiles.length) return;
+      buf = null;
+      entries = [];
+      renderList();
+      ['scanBtn', 'diagBtn', 'extractBtn', 'playBtn', 'exportSf2Btn'].forEach(id => document.getElementById(id).disabled = true);
+
+      if (selectedFiles.length === 1) {
+        const f = selectedFiles[0];
+        baseName = (f.name || 'instrumento').replace(/\.[^.]+$/, '');
+        logEl.textContent = `Leyendo ${f.name} (${f.size} bytes)...`;
+        buf = await readBufferCompat(f);
+        document.getElementById('diagBtn').disabled = false;
+        if (isWav(buf)) {
+          entries = [{ name: f.name, rootMidi: 60, checked: true, getWavBytes: () => buf }];
+          renderList();
+          ['extractBtn', 'playBtn', 'exportSf2Btn'].forEach(id => document.getElementById(id).disabled = false);
+          log(`WAV directo listo (${buf.length} bytes). Ya puedes exportar .SF2.`);
+        } else {
+          document.getElementById('scanBtn').disabled = false;
+          log(`Contenedor cargado (${buf.length} bytes). Pulsa "Inspeccionar firmas" o "2. Escanear RIFF/WAVE".`);
+        }
+        return;
+      }
+
+      // Varios archivos WAV seleccionados directamente para armar el SF2
+      baseName = 'pack_sf2';
+      logEl.textContent = `Cargando ${selectedFiles.length} archivo(s)...`;
+      for (let i = 0; i < selectedFiles.length; i++) {
+        const f = selectedFiles[i];
+        const bytes = await readBufferCompat(f);
+        if (isWav(bytes)) {
+          const midiMatch = f.name.match(/midi[_-]?(\d{1,3})/i);
+          const rootMidi = midiMatch ? Math.min(127, Math.max(0, Number(midiMatch[1]))) : Math.min(127, 60 + i);
+          entries.push({ name: f.name, rootMidi, checked: true, getWavBytes: () => bytes });
+          log(`+ ${f.name} (root ${rootMidi})`);
+        } else {
+          log(`Omitido (no es WAV): ${f.name}`);
+        }
+      }
+      renderList();
+      const has = entries.length > 0;
+      ['extractBtn', 'playBtn', 'exportSf2Btn'].forEach(id => document.getElementById(id).disabled = !has);
+    }
+
+    document.getElementById('fileInput').addEventListener('change', async (e) => {
+      selectedFiles = Array.from(e.target.files || []);
+      if (!selectedFiles.length) return;
+      metaEl.textContent = selectedFiles.length === 1
+        ? `Seleccionado: ${selectedFiles[0].name} (${selectedFiles[0].size} bytes)`
+        : `Seleccionados: ${selectedFiles.length} archivos`;
+      document.getElementById('loadBtn').disabled = false;
+      await loadSelected();
+    });
+
+    document.getElementById('loadBtn').addEventListener('click', loadSelected);
+
+    function findAll(bytes, needle) {
+      const enc = new TextEncoder().encode(needle);
+      const offsets = [];
+      for (let i = 0; i <= bytes.length - enc.length; i++) {
+        let ok = true;
+        for (let j = 0; j < enc.length; j++) { if (bytes[i + j] !== enc[j]) { ok = false; break; } }
+        if (ok) offsets.push(i);
+      }
+      return offsets;
+    }
+
+    document.getElementById('diagBtn').addEventListener('click', () => {
+      if (!buf) return;
+      const hex = Array.from(buf.slice(0, 32)).map(b => b.toString(16).padStart(2, '0')).join(' ');
+      const sigs = ['NI FC', 'MTD', 'TOC', 'NCW', 'RIFF', 'WAVE', 'fmt ', 'data', 'sfbk']
+        .map(s => { const o = findAll(buf, s); return o.length ? `${s}:x${o.length}@${o[0]}` : null; })
+        .filter(Boolean);
+      let zlibHits = 0;
+      for (let i = 0; i < buf.length - 1; i++) {
+        if (buf[i] === 0x78 && (buf[i + 1] === 0x9c || buf[i + 1] === 0xda || buf[i + 1] === 0x01)) zlibHits++;
+      }
+      log('--- DIAGNÓSTICO COMPLETO ---');
+      log(`HEX (32B): ${hex}`);
+      log(`Firmas: ${sigs.join(' | ') || 'ninguna'}`);
+      log(`Cabeceras zlib probables: ${zlibHits}`);
+    });
+
+    document.getElementById('scanBtn').addEventListener('click', () => {
+      if (!buf) return;
+      entries = [];
+      for (let i = 0; i < buf.length - 12; i++) {
+        if (buf[i] === 0x52 && buf[i+1] === 0x49 && buf[i+2] === 0x46 && buf[i+3] === 0x46 &&
+            buf[i+8] === 0x57 && buf[i+9] === 0x41 && buf[i+10] === 0x56 && buf[i+11] === 0x45) {
+          const size = new DataView(buf.buffer, buf.byteOffset + i + 4, 4).getUint32(0, true) + 8;
+          if (i + size <= buf.length && size >= 44) {
+            const idx = entries.length;
+            const offset = i;
+            entries.push({
+              name: `${baseName}_WAV_${idx + 1}.wav`,
+              rootMidi: 60,
+              checked: true,
+              getWavBytes: () => buf.slice(offset, offset + size)
+            });
+            i += size - 1;
+          }
+        }
+      }
+      log(`Bloques RIFF/WAVE válidos: ${entries.length}`);
+      const has = entries.length > 0;
+      ['extractBtn', 'playBtn', 'exportSf2Btn'].forEach(id => document.getElementById(id).disabled = !has);
+      renderList();
+    });
+
+    function renderList() {
+      const box = document.getElementById('wavList');
+      if (!entries.length) {
+        box.innerHTML = '<div class="row" style="color:#999;">Sin bloques WAV válidos.</div>';
+        return;
+      }
+      box.innerHTML = '';
+      entries.forEach((en, idx) => {
+        const row = document.createElement('div');
+        row.className = 'row';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox'; cb.checked = en.checked;
+        cb.onchange = () => { en.checked = cb.checked; };
+
+        const txt = document.createElement('span');
+        txt.style.flex = '1';
+        txt.textContent = `#${idx + 1} ${en.name}`;
+
+        const root = document.createElement('input');
+        root.type = 'number'; root.min = 0; root.max = 127; root.value = en.rootMidi;
+        root.title = 'Nota raíz MIDI';
+        root.onchange = () => { en.rootMidi = Math.max(0, Math.min(127, Number(root.value) || 60)); };
+
+        row.append(cb, txt, root);
+        box.appendChild(row);
+      });
+    }
+
+    function triggerDownload(bytes, name, mime) {
+      const blob = new Blob([bytes], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = name;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+    }
+
+    document.getElementById('extractBtn').addEventListener('click', () => {
+      const sel = entries.filter(e => e.checked);
+      if (!sel.length) return;
+      sel.forEach((en, i) => {
+        setTimeout(() => triggerDownload(en.getWavBytes(), en.name, 'audio/wav'), i * 250);
+      });
+      log(`Extrayendo ${sel.length} WAV(s)...`);
+    });
+
+    document.getElementById('playBtn').addEventListener('click', async () => {
+      const en = entries.find(e => e.checked);
+      if (!en) return;
+      const bytes = en.getWavBytes();
+      ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+      if (ctx.state === 'suspended') await ctx.resume();
+      const audioBuf = await ctx.decodeAudioData(bytes.slice().buffer);
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(ctx.destination);
+      src.start();
+      log(`Reproduciendo ${en.name} (${audioBuf.sampleRate} Hz, ${audioBuf.numberOfChannels} ch)`);
+    });
+
+    function parseWavFull(wavBytes, mixStereo) {
+      const dv = new DataView(wavBytes.buffer, wavBytes.byteOffset, wavBytes.byteLength);
+      let fmt = 1, ch = 1, sr = 22050, bits = 16, dataOff = -1, dataLen = 0;
+      let loopStart = null, loopEnd = null, pos = 12;
+      while (pos + 8 <= wavBytes.length) {
+        const id = String.fromCharCode(wavBytes[pos], wavBytes[pos+1], wavBytes[pos+2], wavBytes[pos+3]);
+        const sz = dv.getUint32(pos + 4, true);
+        if (id === 'fmt ' && pos + 24 <= wavBytes.length) {
+          fmt = dv.getUint16(pos + 8, true);
+          ch = dv.getUint16(pos + 10, true) || 1;
+          sr = dv.getUint32(pos + 12, true) || 22050;
+          bits = dv.getUint16(pos + 22, true) || 16;
+        } else if (id === 'data') {
+          dataOff = pos + 8;
+          dataLen = Math.min(sz, wavBytes.length - dataOff);
+        } else if (id === 'smpl' && pos + 44 + 24 <= wavBytes.length) {
+          const nLoops = dv.getUint32(pos + 36, true);
+          if (nLoops > 0) {
+            loopStart = dv.getUint32(pos + 44 + 8, true);
+            loopEnd = dv.getUint32(pos + 44 + 12, true);
+          }
+        }
+        pos += 8 + sz + (sz % 2);
+      }
+      if (dataOff < 0 || dataLen < 2) return null;
+      const bps = Math.max(1, bits / 8);
+      const frameCount = Math.floor(dataLen / (bps * ch));
+      const samples = new Int16Array(frameCount);
+
+      for (let f = 0; f < frameCount; f++) {
+        let sum = 0, count = 0;
+        const maxCh = mixStereo ? ch : 1;
+        for (let c = 0; c < maxCh; c++) {
+          const o = dataOff + (f * ch + c) * bps;
+          if (o + bps > wavBytes.length) break;
+          let v = 0;
+          if (fmt === 3 && bits === 32) v = Math.max(-1, Math.min(1, dv.getFloat32(o, true)));
+          else if (bits === 16) v = dv.getInt16(o, true) / 32768;
+          else if (bits === 8) v = (wavBytes[o] - 128) / 128;
+          else if (bits === 24) {
+            const raw = wavBytes[o] | (wavBytes[o+1] << 8) | (wavBytes[o+2] << 16);
+            v = (raw & 0x800000 ? raw | ~0xffffff : raw) / 8388608;
+          }
+          sum += v; count++;
+        }
+        const avg = count ? sum / count : 0;
+        samples[f] = Math.max(-32768, Math.min(32767, Math.round(avg * 32767)));
+      }
+      return { sampleRate: sr, samples, loopStart, loopEnd };
+    }
+
+    function releaseToTimecents(sec) {
+      const clamped = Math.max(0.02, Math.min(20, sec));
+      return Math.round(1200 * Math.log2(clamped));
+    }
+
+    function buildSf2(selected, opts) {
+      const parsed = [];
+      for (let i = 0; i < selected.length; i++) {
+        const p = parseWavFull(selected[i].getWavBytes(), opts.mixStereo);
+        if (p && p.samples.length > 8) parsed.push({ entry: selected[i], ...p });
+      }
+      if (!parsed.length) throw new Error('No hay muestras PCM válidas.');
+
+      const pad = 46;
+      let total = pad;
+      for (const p of parsed) total += p.samples.length + pad;
+      const smpl = new Uint8Array(total * 2);
+      const smplDv = new DataView(smpl.buffer);
+      const shdrEntries = [];
+      let cur = 0;
+
+      for (const p of parsed) {
+        const start = cur;
+        smpl.set(new Uint8Array(p.samples.buffer, p.samples.byteOffset, p.samples.byteLength), cur * 2);
+        cur += p.samples.length;
+        const end = cur;
+        cur += pad;
+
+        let ls = start, le = Math.max(start + 1, end - 1), mode = 0;
+        if (opts.keepLoops && p.loopStart !== null && p.loopEnd !== null && p.loopEnd > p.loopStart && p.loopEnd < p.samples.length) {
+          ls = start + p.loopStart;
+          le = start + p.loopEnd;
+          mode = 1;
+        }
+        shdrEntries.push({
+          name: p.entry.name.replace(/\.wav$/i, '').slice(0, 19) || 'Sample',
+          start, end, loopStart: ls, loopEnd: le,
+          sampleRate: p.sampleRate, rootMidi: p.entry.rootMidi, mode
+        });
+      }
+      shdrEntries.push({ name: 'EOS', start: 0, end: 0, loopStart: 0, loopEnd: 0, sampleRate: 0, rootMidi: 0, mode: 0 });
+
+      const chunk = (id, data) => {
+        const out = new Uint8Array(8 + data.length + (data.length % 2));
+        for (let i = 0; i < 4; i++) out[i] = id.charCodeAt(i);
+        new DataView(out.buffer).setUint32(4, data.length, true);
+        out.set(data, 8);
+        return out;
+      };
+      const list = (type, arr) => {
+        const body = 4 + arr.reduce((a, b) => a + b.length, 0);
+        const out = new Uint8Array(8 + body);
+        for (let i = 0; i < 4; i++) out[i] = 'LIST'.charCodeAt(i);
+        new DataView(out.buffer).setUint32(4, body, true);
+        for (let i = 0; i < 4; i++) out[8 + i] = type.charCodeAt(i);
+        let o = 12; for (const x of arr) { out.set(x, o); o += x.length; }
+        return out;
+      };
+      const zstr = (s, n) => { const b = new Uint8Array(n); for (let i = 0; i < Math.min(n - 1, s.length); i++) b[i] = s.charCodeAt(i); return b; };
+
+      const ifil = new Uint8Array(4); new DataView(ifil.buffer).setUint16(0, 2, true); new DataView(ifil.buffer).setUint16(2, 1, true);
+      const INFO = list('INFO', [chunk('ifil', ifil), chunk('isng', zstr('EMU8000', 16)), chunk('INAM', zstr(baseName.slice(0, 250), 256))]);
+      const sdta = list('sdta', [chunk('smpl', smpl)]);
+
+      const phdr = new Uint8Array(76); phdr.set(zstr('ExportSF2', 20), 0); phdr.set(zstr('EOP', 20), 38); new DataView(phdr.buffer).setUint16(58, 255, true); new DataView(phdr.buffer).setUint16(62, 1, true);
+      const pbag = new Uint8Array(8); new DataView(pbag.buffer).setUint16(4, 1, true);
+      const pmod = new Uint8Array(10);
+      const pgen = new Uint8Array(8); new DataView(pgen.buffer).setUint16(0, 41, true);
+      const inst = new Uint8Array(44); inst.set(zstr('Inst0', 20), 0); inst.set(zstr('EOI', 20), 22); new DataView(inst.buffer).setUint16(42, shdrEntries.length - 1, true);
+
+      const nZone = shdrEntries.length - 1;
+      const ibag = new Uint8Array((nZone + 1) * 4);
+      const imod = new Uint8Array(10);
+      const relTc = releaseToTimecents(opts.releaseSec);
+      const igen = new Uint8Array(nZone * 4 * 4); // 4 generadores por zona
+      let ig = 0;
+      for (let i = 0; i < nZone; i++) {
+        new DataView(ibag.buffer).setUint16(i * 4, ig, true);
+        const dv = new DataView(igen.buffer);
+        const s = shdrEntries[i];
+        dv.setUint16(ig * 4, 43, true); dv.setUint16(ig * 4 + 2, 127, true); ig++;          // velRange
+        dv.setUint16(ig * 4, 38, true); dv.setInt16(ig * 4 + 2, relTc, true); ig++;        // volEnvRelease
+        dv.setUint16(ig * 4, 54, true); dv.setUint16(ig * 4 + 2, s.mode, true); ig++;       // sampleModes
+        dv.setUint16(ig * 4, 53, true); dv.setUint16(ig * 4 + 2, i, true); ig++;            // sampleID
+      }
+      new DataView(ibag.buffer).setUint16(nZone * 4, ig, true);
+
+      const shdr = new Uint8Array(shdrEntries.length * 46);
+      shdrEntries.forEach((s, i) => {
+        const o = i * 46; shdr.set(zstr(s.name, 20), o); const dv = new DataView(shdr.buffer);
+        dv.setUint32(o + 20, s.start, true); dv.setUint32(o + 24, s.end, true);
+        dv.setUint32(o + 28, s.loopStart, true); dv.setUint32(o + 32, s.loopEnd, true);
+        dv.setUint32(o + 36, s.sampleRate, true);
+        shdr[o + 40] = s.rootMidi; shdr[o + 44] = 1;
+      });
+      const pdta = list('pdta', [chunk('phdr', phdr), chunk('pbag', pbag), chunk('pmod', pmod), chunk('pgen', pgen), chunk('inst', inst), chunk('ibag', ibag), chunk('imod', imod), chunk('igen', igen), chunk('shdr', shdr)]);
+
+      const body = 4 + INFO.length + sdta.length + pdta.length;
+      const out = new Uint8Array(8 + body);
+      for (let i = 0; i < 4; i++) out[i] = 'RIFF'.charCodeAt(i);
+      new DataView(out.buffer).setUint32(4, body, true);
+      for (let i = 0; i < 4; i++) out[8 + i] = 'sfbk'.charCodeAt(i);
+      let o = 12; out.set(INFO, o); o += INFO.length; out.set(sdta, o); o += sdta.length; out.set(pdta, o);
+      return out;
+    }
+
+    document.getElementById('exportSf2Btn').addEventListener('click', () => {
+      const sel = entries.filter(e => e.checked);
+      if (!sel.length) return;
+      try {
+        const opts = {
+          mixStereo: document.getElementById('stereoMix').checked,
+          keepLoops: document.getElementById('keepLoops').checked,
+          releaseSec: Number(document.getElementById('relSec').value) || 0.45
+        };
+        const sf2 = buildSf2(sel, opts);
+        const outName = `${baseName}.sf2`;
+        triggerDownload(sf2, outName, 'application/octet-stream');
+        log(`SF2 exportado: ${outName} (${(sf2.length / 1024).toFixed(1)} KB)`);
+      } catch (err) {
+        log('Error SF2: ' + err.message);
+      }
+    });
+  </script>
+</body>
+</html>
